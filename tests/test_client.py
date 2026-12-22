@@ -505,3 +505,27 @@ def test_v132_delete_404_after_only_429_is_still_an_error(monkeypatch: pytest.Mo
     with pytest.raises(CallRailError) as exc:
         c.delete("a/ACC1/trackers/TRKnope.json")
     assert exc.value.status == 404
+
+
+@responses.activate
+def test_v140_connect_timeout_then_404_is_not_a_successful_delete(monkeypatch) -> None:
+    """A connect timeout never reached CallRail, so the 404 is genuine."""
+    import requests
+
+    c = _fresh(monkeypatch, retries=1)
+    url = "https://api.callrail.com/v3/a/ACC1/tags/1.json"
+    responses.add(responses.DELETE, url, body=requests.exceptions.ConnectTimeout("no route"))
+    responses.add(responses.DELETE, url, json={"error": "Not found"}, status=404)
+    with pytest.raises(CallRailError):
+        c.delete("a/ACC1/tags/1.json")
+
+
+@responses.activate
+def test_v140_paginate_flags_an_empty_page_before_the_last(monkeypatch) -> None:
+    c = _fresh(monkeypatch)
+    url = "https://api.callrail.com/v3/a/ACC1/calls.json"
+    responses.add(responses.GET, url, json={"calls": [{"id": "1"}], "total_pages": 5}, status=200)
+    responses.add(responses.GET, url, json={"calls": [], "total_pages": 5}, status=200)
+    stats: dict[str, object] = {}
+    assert len(list(c.paginate("a/ACC1/calls.json", items_key="calls", stats=stats))) == 1
+    assert stats["truncated"] is True

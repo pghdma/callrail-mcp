@@ -197,7 +197,7 @@ class CallRailClient:
             {
                 "Authorization": f"Token token={self.api_key}",
                 "Accept": "application/json",
-                "User-Agent": "callrail-mcp/1.3.2 (+https://github.com/pghdma/callrail-mcp)",
+                "User-Agent": "callrail-mcp/1.4.0 (+https://github.com/pghdma/callrail-mcp)",
                 # Documented convention for third-party integrations.
                 "Request-From": "callrail-mcp",
             }
@@ -282,7 +282,9 @@ class CallRailClient:
                 resp = self.session.request(method, url, **kwargs)
             except RETRYABLE_NETWORK_ERRORS as e:
                 last_exc = e
-                maybe_processed = True
+                # A connect timeout means the request was never sent.
+                if not isinstance(e, requests.exceptions.ConnectTimeout):
+                    maybe_processed = True
                 # Network errors: only retry for idempotent methods. A
                 # connection-reset on a POST might mean the server already
                 # processed the create; retrying would duplicate.
@@ -471,7 +473,8 @@ class CallRailClient:
                 capped total as if it were complete. Keys set:
                 `pages_fetched`, `items_yielded`, `total_records` (server
                 figure when present), `truncated` (True when the max_pages
-                cap stopped us before the last page), `max_pages`.
+                cap or an empty page stopped us before the last page),
+                `max_pages`.
             max_pages: Safety cap.
         """
         params = dict(params or {})
@@ -505,6 +508,10 @@ class CallRailClient:
                         key = k
                         break
             if not key or not data.get(key):
+                promised = data.get("total_pages")
+                if stats is not None and isinstance(promised, int) and promised > page:
+                    # An empty page before the last one: items are missing.
+                    stats["truncated"] = True
                 break
             items = data[key]
             # Defensive: a malformed response with a STRING where the

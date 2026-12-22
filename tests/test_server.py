@@ -4039,7 +4039,7 @@ def test_v120_call_stats_accepts_full_group_by_enum(
 
     assert set(VALID_CALL_STATS_GROUP_BY) == {
         "company", "company_id", "source", "keywords",
-        "campaign", "referrer", "landing_page", "last_requested_page",
+        "campaign", "referrer", "landing_page", "last_requested_page", "tracker",
     }
     monkeypatch.setenv("CALLRAIL_API_KEY", "test-key")
     server_mod._client = CallRailClient(max_retries=0)
@@ -5208,3 +5208,177 @@ def test_v132_untyped_advanced_call_flow_is_not_flattened(server_with_mock_clien
     out = json.loads(server_mod.update_tracker(tracker_id="TRK1", destination_number="+14129548337"))
     assert out["error"] is True
     assert [c.request.method for c in responses.calls] == ["GET", "GET"]
+
+
+# ---- v1.4.0 ----
+
+CALLS = "https://api.callrail.com/v3/a/ACC1/calls.json"
+
+
+def _v140_calls(calls: list[dict[str, object]], **extra: object) -> None:
+    _v130_stub("calls.json", {"calls": calls, "total_pages": 1, "total_records": len(calls), **extra})
+
+
+def _v140_put(cid: str, status: int = 200, body: dict[str, object] | None = None) -> None:
+    url = f"https://api.callrail.com/v3/a/ACC1/calls/{cid}.json"
+    responses.add(responses.GET, url, json={"id": cid, "tags": []}, status=200)
+    responses.add(responses.PUT, url, json=body or {"id": cid}, status=status)
+
+
+def _puts() -> list[str]:
+    return [str(c.request.url).split("/calls/")[1][:-5] for c in responses.calls if c.request.method == "PUT"]
+
+
+@responses.activate
+def test_v140_unknown_tool_arguments_are_rejected(server_with_mock_client) -> None:
+    """A dropped filter on a bulk write used to widen it to every call."""
+    import asyncio
+
+    for name, args in (
+        ("bulk_update_calls", {"days": 7, "landing_page": "/x", "set_spam": True, "dry_run": False}),
+        ("list_calls", {"not_a_filter": 1}),
+    ):
+        try:
+            result = asyncio.run(server_mod.mcp.call_tool(name, args))
+        except Exception as e:  # both SDK majors raise their own ToolError
+            assert next(k for k in args if k in ("landing_page", "not_a_filter")) in str(e)
+        else:
+            assert getattr(result, "isError", False) or getattr(result, "is_error", False)
+    assert len(responses.calls) == 0
+    for tool in server_mod.mcp._tool_manager.list_tools():
+        assert tool.parameters["additionalProperties"] is False, tool.name
+
+
+@responses.activate
+def test_v140_bulk_rejects_bad_filters_before_any_request(server_with_mock_client) -> None:
+    bad: list[dict[str, object]] = [
+        {"source": ""}, {"source": "  "}, {"company_id": ""}, {"company_id": "  "}, {"company_id": "123"},
+        {"tracker_id": "x"}, {"direction": "sideways"}, {"call_type": "nope"}, {"set_lead_status": "hot"},
+        {"min_duration": -1}, {"max_duration": True}, {"time_zone": "EST"},
+        {"company_id": "COM1", "days": 0},
+    ]
+    for kw in bad:
+        out = json.loads(server_mod.bulk_update_calls(**{"set_spam": True, "dry_run": False, **kw}))  # type: ignore[arg-type]
+        assert out["error"] is True, kw
+    assert len(responses.calls) == 0
+
+
+@responses.activate
+def test_v140_bulk_duration_and_server_filters(server_with_mock_client) -> None:
+    _v140_calls([
+        {"id": "CAL1", "duration": 5}, {"id": "CAL2", "duration": 900},
+        {"id": "CAL3", "duration": None}, {"id": "CAL4", "duration": 10},
+    ])
+    for cid in ("CAL1", "CAL2", "CAL3", "CAL4"):
+        _v140_put(cid)
+    out = json.loads(server_mod.bulk_update_calls(
+        start_date="2026-01-01", end_date="2026-01-31", direction="inbound", call_type="abandoned",
+        tracker_id="TRK1", max_duration=10, set_note="n", dry_run=False,
+    ))
+    assert out["updated"] == 2 and _puts() == ["CAL1", "CAL4"]
+    q = _qs(str(responses.calls[1].request.url))
+    assert (q["start_date"], q["end_date"]) == (["2026-01-01"], ["2026-01-31"])
+    assert (q["direction"], q["call_type"], q["tracker_id"]) == (["inbound"], ["abandoned"], ["TRK1"])
+
+
+@responses.activate
+def test_v140_bulk_rerun_moves_past_already_tagged(server_with_mock_client, monkeypatch) -> None:
+    monkeypatch.setattr(server_mod, "_BULK_UPDATE_CAP", 1)
+    _v140_calls([{"id": "CAL1", "tags": ["vip"]}, {"id": "CAL2", "tags": []}])
+    _v140_put("CAL1")
+    _v140_put("CAL2")
+    out = json.loads(server_mod.bulk_update_calls(days=7, set_tags_add=["vip"], dry_run=False))
+    assert _puts() == ["CAL2"]
+    assert out["already_tagged_skipped"] == 1 and out["truncated_at_cap"] is False
+
+
+@responses.activate
+def test_v140_bulk_failure_carries_the_reason_and_preview_is_honest(server_with_mock_client) -> None:
+    _v140_calls([{"id": "CAL1", "answered": True, "call_disposition": "voice_assist"}])
+    _v140_put("CAL1", 400, {"error": "because reasons"})
+    row = json.loads(server_mod.bulk_update_calls(days=7, set_note="n"))["would_update_calls"][0]
+    assert row["answered"] is False and row["call_disposition"] == "voice_assist"
+    out = json.loads(server_mod.bulk_update_calls(days=7, set_note="n", dry_run=False))
+    assert "because reasons" in out["failures"][0]["body"]
+
+
+@responses.activate
+def test_v140_eligibility_uses_the_disposition(server_with_mock_client) -> None:
+    _v130_stub("calls/CAL1.json", {"gclid": "g", "duration": 120, "answered": True, "call_disposition": "voice_assist"})
+    out = json.loads(server_mod.call_eligibility_check(call_id="CAL1"))
+    assert out["google_ads_eligible"] is False and out["checks"]["answered"] is False
+    assert any("Voice Assist" in r for r in out["rejection_reasons"])
+    assert "call_disposition" in _qs(str(responses.calls[1].request.url))["fields"][0]
+
+
+@responses.activate
+def test_v140_spam_scans_inbound_and_skips_missing_durations(server_with_mock_client, monkeypatch) -> None:
+    monkeypatch.setattr(server_mod, "_SPAM_AUTO_TAG_CAP", 1)
+    spam: dict[str, object] = {"duration": 3, "answered": False, "first_call": True}
+    _v140_calls([
+        {**spam, "id": "CAL1", "tags": ["junk"]}, {**spam, "id": "CAL2", "tags": []},
+        {**spam, "id": "CAL3", "duration": None, "tags": []},
+    ])
+    _v140_put("CAL2")
+    out = json.loads(server_mod.spam_detector(company_id="COM1", auto_tag=True, tag_name=" junk "))
+    assert _qs(str(responses.calls[1].request.url))["direction"] == ["inbound"]
+    assert {s["call_id"] for s in out["likely_spam"]} == {"CAL1", "CAL2"}
+    assert _puts() == ["CAL2"] and out["tagged_count"] == 1 and out["already_tagged_count"] == 1
+    assert out["tag_name_used"] == "junk" and out["tag_truncated_at_cap"] is False
+    before = len(responses.calls)
+    assert json.loads(server_mod.spam_detector(company_id="COM1", auto_tag=True, tag_name=" "))["error"] is True
+    assert json.loads(server_mod.spam_detector(company_id="123", auto_tag=True))["error"] is True
+    assert len(responses.calls) == before
+
+
+@pytest.mark.parametrize(("typed", "stored"), [
+    ("412-555-1234 x77", "+14125551234"), ("(412) 555-1234 ext. 9", "+14125551234"),
+    ("0412345678", "+61412345678"), ("0044 20 7946 0958", "+442079460958"), ("+14125551234", "+14125551234"),
+])
+@responses.activate
+def test_v140_number_search_drops_extensions_and_zeros(server_with_mock_client, typed: str, stored: str) -> None:
+    _v140_calls([{"id": "CAL1", "customer_phone_number": stored}])
+    assert json.loads(server_mod.search_calls_by_number(phone_number=typed))["match_count"] == 1
+
+
+@responses.activate
+def test_v140_usage_summary_warns_when_window_is_not_a_cycle(server_with_mock_client) -> None:
+    _v130_stub("companies.json", {"companies": [{"id": "COM1", "name": "Old", "status": "disabled"}], "total_pages": 1})
+    long = json.loads(server_mod.usage_summary(days=90))
+    assert "91 days" in long["cost_warning"] and long["excluded_inactive_companies"] == 1
+    for days in (28, 30, 31):
+        assert json.loads(server_mod.usage_summary(days=days))["cost_warning"] is None
+
+
+@responses.activate
+def test_v140_text_messages_filters(server_with_mock_client) -> None:
+    _v130_stub("text-messages.json", {"conversations": []})
+    server_mod.list_text_messages(state="spam", search="412", fields="source", time_zone="America/New_York")
+    q = _qs(str(responses.calls[1].request.url))
+    assert (q["state"], q["search"], q["fields"], q["time_zone"]) == (["spam"], ["412"], ["source"], ["America/New_York"])
+    before = len(responses.calls)
+    assert json.loads(server_mod.list_text_messages(state="zzz"))["error"] is True
+    assert len(responses.calls) == before
+
+
+@responses.activate
+def test_v140_tag_writes_are_cleaned_and_capped(server_with_mock_client) -> None:
+    _stub_account()
+    _v140_put("CAL1")
+    assert json.loads(server_mod.add_call_tags("CAL1", [f"t{i}" for i in range(101)]))["error"] is True
+    assert json.loads(server_mod.update_call("CAL1", tags=["  ", None]))["error"] is True  # type: ignore[list-item]
+    assert len(responses.calls) == 0
+    server_mod.update_call("CAL1", tags=[" a ", "a", ""])
+    assert json.loads(responses.calls[-1].request.body or "{}") == {"tags": ["a"]}
+    server_mod.update_call("CAL1", tags=[])
+    assert json.loads(responses.calls[-1].request.body or "{}") == {"tags": []}
+
+
+def test_v140_timeseries_guard_covers_weeks_and_local_today(server_with_mock_client) -> None:
+    out = json.loads(server_mod.call_timeseries(interval="week", days=1825))
+    assert out["error"] is True and "200" in out["message"]
+    assert json.loads(server_mod.call_timeseries(start_date="2026-01-01", time_zone="EST"))["error"] is True
+
+
+def test_v140_account_tz_skips_an_invalid_first_company() -> None:
+    assert server_mod._pick_account_tz([{"time_zone": "Mars/Base"}, {"time_zone": "America/Denver"}]) == "America/Denver"

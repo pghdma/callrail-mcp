@@ -127,7 +127,7 @@ The server speaks standard MCP stdio. Any client that supports stdio MCP servers
 | `get_call` | Full detail for a specific call |
 | `call_summary` | Aggregate stats (total, answered by a person, voicemail, missed, by disposition, by source, duration) for a window |
 | `list_form_submissions` | CallRail Form Tracking submissions. Filter by `lead_status`, `tags` and `person_lead`; sort by `submitted_at` or `form_url` |
-| `list_text_messages` | SMS conversations |
+| `list_text_messages` | SMS conversations, with `search`, `state` (active, archived, spam, inbox) and `fields` |
 | `list_users` | Account users, paginated. Filter by `company_id`, `search` names and emails, sort by `email` or `created_at` |
 | `get_call_recording` | Recording URL (if recording enabled). CallRail documents the link as good for at least 24 hours; HIPAA accounts get a temporary URL that expires in about 24 hours |
 | `get_call_transcript` | Transcript plus `conversational_transcript`, `call_summary`, `call_highlights`, `keywords_spotted`, `sentiment` and `speaker_percent` via field selection (Premium Conversation Intelligence required since 2026-05-21) |
@@ -181,7 +181,7 @@ The server speaks standard MCP stdio. Any client that supports stdio MCP servers
 |---|---|
 | `list_leads` / `get_lead_timeline` | CallRail's deduplicated person records (sortable by `created_at`, `name` or `email`), plus full cross-channel history (calls, forms, texts) per lead with first and last touch attribution |
 | `list_sms_threads` / `get_sms_thread` / `update_sms_thread` | SMS-thread lead management: tag, note, and qualify texting leads the way you would calls. Threads can be windowed by date and searched by number, name or tag |
-| `call_stats` | Server-side call aggregation via `/calls/summary.json`. Group by company, company_id, source, keywords, campaign, referrer, landing_page, or last_requested_page in one request instead of paginating every call. Takes the same server-side filters as `list_calls` (`answer_status`, `direction`, `device`, `lead_status`, `first_time_callers`, duration bounds, `tags`, `tracker_ids`, `search`, `time_zone`) |
+| `call_stats` | Server-side call aggregation via `/calls/summary.json`. Group by company, company_id, source, keywords, campaign, referrer, landing_page, last_requested_page, or tracker in one request instead of paginating every call. Takes the same server-side filters as `list_calls` (`answer_status`, `direction`, `device`, `lead_status`, `first_time_callers`, duration bounds, `tags`, `tracker_ids`, `search`, `time_zone`) |
 | `call_timeseries` | Call-volume trend line. Supports `interval` (hour, day, week, month, year), the same filters as `call_stats`, and guards CallRail's 200-data-point limit before sending |
 | `form_stats` | Server-side form-submission totals. `group_by` (source, keywords, campaign, referrer, landing_page, form_name, company), `fields` (total_forms, first_forms, leads), `lead_status` and `tags` |
 | `get_call_page_views` | The visitor's page-view journey behind a call. Pairs with `call_eligibility_check` for conversion debugging |
@@ -193,8 +193,8 @@ The server speaks standard MCP stdio. Any client that supports stdio MCP servers
 | `usage_summary` | Per-company cost-attribution breakdown for the cycle: minutes used, active numbers, estimated cost share, sorted by biggest cost driver. Answers "which client is burning my CallRail budget" |
 | `call_eligibility_check` | Audit whether a specific call qualifies as a Google Ads conversion. Checks `gclid` presence, answered status, duration against Google's threshold (default 60s), and source |
 | `compare_periods` | Compare the current N-day window against the previous one. Per-company minute and call deltas plus biggest mover |
-| `bulk_update_calls` | Apply one update (tag, note, lead_status, spam) to every call matching a filter. `dry_run=True` by default and capped at 500 calls |
-| `spam_detector` | Heuristically flag likely-spam calls (short duration, unanswered, repeat-caller patterns). Optional `auto_tag=True` adds an `auto_detected_spam` tag. Deliberately does not set `spam=True`, which would hide the call from default GETs |
+| `bulk_update_calls` | Apply one update (tag, note, lead_status, spam) to every call matching a filter. `dry_run=True` by default and capped at 500 calls. Filters include dates, source, tracker, direction, call type and duration |
+| `spam_detector` | Heuristically flag likely-spam inbound calls (short duration, unanswered, repeat-caller patterns). Optional `auto_tag=True` adds an `auto_detected_spam` tag. Deliberately does not set `spam=True`, which would hide the call from default GETs |
 
 All tools accept `account_id` optionally; if omitted, the first accessible account is auto-resolved and cached for the process. Set `CALLRAIL_ACCOUNT_ID` to pin it and skip the lookup. Most tools accept `company_id` to filter to a single client.
 
@@ -209,6 +209,7 @@ CallRail's `GET /calls.json` accepts `answer_status` (`answered`, `missed`, `voi
 Two more things CallRail does that bit me:
 
 - **Voicemail counts as answered on CallRail's side**, because its system picked up. Since v1.3.0 `call_summary`, `spam_detector`, `call_eligibility_check` and `bulk_update_calls` treat a call as answered only when a person answered (`answered` and not `voicemail`) and report voicemail separately. Since v1.3.2 they use CallRail's `call_disposition` field when it is present, which also separates abandoned and Voice Assist calls. `answer_status=missed` includes voicemail.
+- **Unknown arguments are rejected.** Since v1.4.0 a tool that gets a parameter it does not have returns an error naming it. Before that the MCP SDK dropped it silently, which on a bulk update could mean a missing filter.
 - **No date window means CallRail's `recent` range**, the previous 7 days including today, not all time. Windowed tools accept an IANA `time_zone` so day boundaries match the client's reporting zone, and `usage_summary` / `compare_periods` forward the account's zone automatically. Communication Records are retained for 25 months, so a window reaching past that returns an error asking for a narrower range.
 
 Validation is strict throughout: phone-number format, area code (`^\d{3}$`), session pool size (CallRail's 4 to 50 range), name, whisper, and greeting length caps, and a 12-value source-type enum.

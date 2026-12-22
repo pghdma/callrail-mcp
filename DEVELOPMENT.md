@@ -7,7 +7,7 @@ Repo: https://github.com/pghdma/callrail-mcp. MIT, public.
 ## Where things live
 
 - **Source:** `src/callrail_mcp/` (`client.py`, `server.py`, `__init__.py`, `__main__.py`)
-- **Tests:** `tests/`: 517 passing, uses `responses` + `hypothesis`. No real API hits in CI.
+- **Tests:** `tests/`: 536 passing, uses `responses` + `hypothesis`. No real API hits in CI.
 - **Local dev venv:** `.venv/` (created via `python -m venv .venv && pip install -e ".[dev]"`).
 - **pipx install:** `~/.local/bin/callrail-mcp` → points to `~/.local/pipx/venvs/callrail-mcp/`.
 - **API key:** `~/.config/callrail/api-key.txt` (mode 600). Also honored: `CALLRAIL_API_KEY` env, `CALLRAIL_API_KEY_FILE` env.
@@ -43,12 +43,14 @@ Restart your MCP client after `pipx install --force` for new tools to appear in 
 - **No `logging.basicConfig()` at import time.** Library hygiene, only `main()` (CLI entry) configures logging.
 - **Lazy client init.** `server.get_client()` is the accessor; `server.client` is a proxy for back-compat. Module import must not require a key.
 - **Tool annotations.** Every `@mcp.tool` passes one of `_READ`, `_CREATE`, `_UPDATE`, `_DELETE`, `_BULK_WRITE`, `_DIAL`. `test_v130_every_tool_is_annotated` enumerates the write set, so a new write tool must be added there too.
+- **Unknown arguments are errors.** `_forbid_unknown_arguments()` sets `extra=forbid` on every tool's argument model at import, because the SDK drops unknown names silently. Define tools above that call.
+- **An empty filter never widens a write.** Reject `""`, do not treat it as "no filter".
 - **No silent no-ops.** When CallRail ignores or rejects a field (read-only toggles, PUT fields that do not exist), reject it with the reason or report it under `api_warnings`. Check the request-body table in the docs, not the response fields.
 - **Shared validators for filters:** `_validate_choice` (enums), `_validate_time_zone` (IANA via zoneinfo), `_validate_fields_list` (comma-separated `fields`), `_validate_filter_list` (`tags[]`-style lists).
 
 ## API coverage limits, endpoints we deliberately did NOT ship
 
-Probed live 2026-04-24, re-probed 2026-07-03, 2026-10-05 and 2026-11-10. These
+Probed live 2026-04-24, re-probed 2026-07-03, 2026-10-05, 2026-11-10 and 2026-12-21. These
 endpoints are documented but return **403 "You do not have permission"**
 on this account. Re-attempt if account/plan is upgraded:
 
@@ -124,6 +126,10 @@ plans):
 - `call_disposition` (field selection on calls; Sean McCrohan at CallRail pointed us at it, 2026-10) is becoming the explicit exclusive state: answered, missed, abandoned, voicemail, voicemail_abandoned, voice_assist. Live 2026-11-10 it mirrors `call_type` and returns "outbound" for outbound calls; the docs say that will become null. `_human_answered()` prefers it. `notice` is NOT a selectable field; it appears on its own when a transcript is plan-gated.
 - `call_type` filter enum per the API's own 400: all, first_call, missed, abandoned, voicemails, inbound, outbound, voice_assist. `answer_status` also takes `all`. An unknown filter NAME (for example `disposition=x`) is silently ignored with a 200.
 - Response headers carry `X-Rate-Limit-Hourly-Used/Allowed` and `X-Rate-Limit-Daily-Used/Allowed` (undocumented).
+- `days=N` in this server covers N+1 calendar dates (N full days plus today so far). Changing it would shift every historical number, so it is documented instead.
+- `state` on GET /text-messages accepts active, archived, spam, inbox (400 otherwise). GET /sms-threads ignores it.
+- `group_by=tracker` works on /calls/summary (live 2026-12-21) but is missing from the docs table.
+- Webhooks carry `Signature-256` (HMAC-SHA256) since 2026-12-03; `Signature` (HMAC-SHA1) is deprecated.
 - `search` on GET /calls matches any fragment of customer_number as well as names, notes, source and the business number; `search_calls_by_number` uses it to narrow, then matches the suffix exactly.
 
 ## Validation guards added across versions (don't re-discover these)
@@ -138,7 +144,7 @@ plans):
 - `_err()` truncates body to 500 chars + decodes bytes defensively.
 - API key file: `$VAR` expansion, mode-600 warning (skipped on Windows).
 
-## Current version: 1.3.2
+## Current version: 1.4.0
 
 See `CHANGELOG.md` for full history. Highlights:
 - `0.1.0`: initial 12 read tools
@@ -166,10 +172,11 @@ See `CHANGELOG.md` for full history. Highlights:
 - `0.7.0`: Final API parity push: 8 more tools (get_tag, list/get_integration, create_form_submission, create_outbound_call w/ confirm_dialing safety, list/create/update/delete_notification). API coverage 75% → ~85%
 - `1.0.0`: **First stable release published to PyPI.** Locked feature surface; all remaining gaps are documented as out-of-scope (account-permission-gated or UI-only on standard CallRail plans).
 - `1.1.0` to `1.2.2`: leads, SMS threads, server-side analytics, filter corrections, house style, automated PyPI + registry publishing.
+- `1.4.0`: third sweep (2026-12-21): unknown arguments rejected, bulk write filters hardened and extended, `group_by=tracker`, text message filters, spam and eligibility fixes.
 - `1.3.2`: second sweep (2026-11-10): `call_disposition`, new call types, nine review fixes (429-then-404 delete, numeric ids at the schema, transcript `available`, non-IANA time zones).
 - `1.3.0`: **Health sweep against the current docs and live API.** Voicemail counted separately from answered; 40+ documented filters and `fields` options wired through; request contracts corrected for companies, users, form submissions, trackers, tags and notifications; call-flow merge on `update_tracker`; tool annotations; `CALLRAIL_ACCOUNT_ID`.
 
-**Tests: 517 passing. 57 tools total. mypy --strict + ruff + pytest -W error + bandit all clean.**
+**Tests: 536 passing. 57 tools total. mypy --strict + ruff + pytest -W error + bandit all clean.**
 
 ## Future work (deferred, see "API coverage limits" above)
 

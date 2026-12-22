@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-21
+
+Third health sweep: CallRail's docs and live API compared with the code,
+plus a review of the areas earlier reviews had not covered. Every defect
+was reproduced before it was fixed.
+
+### Changed
+
+- **Unknown arguments are now an error.** The MCP SDK drops argument names
+  a tool does not declare. On `bulk_update_calls` that turned a mistyped or
+  invented filter into "every call in the window", and marking calls as
+  spam cannot be undone through the API. All 57 tools now reject unknown
+  names and say which one was wrong.
+- `bulk_update_calls` rejects an empty `source` or `company_id`, a company
+  id without the `COM` prefix, `days=0` without dates, and an unknown
+  `set_lead_status`. The empty values used to widen the write.
+- `spam_detector` scans inbound calls only. Unanswered outbound calls used
+  to score as spam and could be tagged. Calls with no duration no longer
+  count as very short, and `tag_name` is checked before the scan.
+
+### Added
+
+- `bulk_update_calls`: `start_date`, `end_date`, `time_zone`, `direction`,
+  `call_type`, `tracker_id`, `min_duration` and `max_duration`.
+- `list_text_messages`: `search`, `state`, `fields` and `time_zone`.
+- `call_stats` can group by `tracker`. `direction` and `device` accept
+  `all`. Both match the values the live API lists.
+- `time_zone` on `spam_detector` and `search_calls_by_number`.
+- `usage_summary` returns `cost_warning` when the window is not about one
+  billing cycle, and `excluded_inactive_companies`.
+- `list_integrations` notes CallRail's new `Signature-256` webhook header
+  (2026-12-03) and the deprecation of `Signature`.
+
+### Fixed
+
+- `call_eligibility_check` passed Voice Assist calls as answered.
+- A second run of `bulk_update_calls` (tags only) or `spam_detector`
+  repeated the same capped batch. Calls that already have the tag are now
+  skipped before the cap, so a rerun reaches the rest.
+- `bulk_update_calls` failures include CallRail's own error text, and the
+  preview shows whether a person answered.
+- `search_calls_by_number` found nothing for numbers typed with an
+  extension or a leading zero.
+- `call_timeseries` checks the 200 point limit for weekly buckets and uses
+  the requested time zone for "today".
+- `add_call_tags` enforces its documented 100 tag limit, and `update_call`
+  and `update_form_submission` clean their tag lists.
+- One company with an invalid time zone no longer forces UTC when the next
+  company has a valid one. Windows installs now include `tzdata`.
+- A DELETE that never connected and then got a 404 is no longer reported
+  as deleted, and `delete_tag` passes `already_gone` through.
+- Pagination that hits an empty page before the last one is reported as
+  truncated.
+- Docstrings now say that `days=N` means N full days plus today so far.
+
 ## [1.3.2] - 2026-11-10
 
 Second health sweep. CallRail's docs list no new endpoints since May, but

@@ -153,9 +153,10 @@ def _date_window(
     - `tz` is the IANA timezone for "today"; defaults to UTC. Pass the
       account's `time_zone` (e.g. "America/New_York") to align day
       boundaries with the user's business day rather than UTC midnight.
-      A user in PT asking for `days=1` at 5pm PT (= 1am next-day UTC)
-      with tz="UTC" gets two calendar days; with tz="America/Los_Angeles"
-      gets the actual one PT day they meant.
+      At 5pm PT it is already tomorrow in UTC, so tz="UTC" would shift the
+      whole window a day late for a Los Angeles account.
+    - `days=N` starts N days before the end date and includes both ends, so
+      it covers N full days plus today so far (N+1 calendar dates).
 
     Defensively coerces string `days` (e.g. `"7"` from MCP clients sending
     loose JSON) to int. `_validate_window` does the same coercion but only
@@ -290,8 +291,7 @@ def _pick_account_tz(active_companies: list[dict[str, Any]]) -> str:
                 return tz
             if tz not in _warned_tzs:
                 _warned_tzs.add(tz)
-                logger.warning("Company time zone %r is not an IANA zone; using UTC.", tz)
-            return "UTC"
+                logger.warning("Company time zone %r is not an IANA zone; ignoring it.", tz)
     return "UTC"
 
 
@@ -441,8 +441,9 @@ VALID_ANSWER_STATUS: tuple[str, ...] = ("answered", "missed", "voicemail", "all"
 
 # Documented GET /calls.json filters, live-verified 2026-10-05 (each value
 # below either changed total_records or appeared in CallRail's own 400 enum).
-VALID_CALL_DIRECTIONS: tuple[str, ...] = ("inbound", "outbound")
-VALID_CALL_DEVICES: tuple[str, ...] = ("desktop", "mobile")
+VALID_CALL_DIRECTIONS: tuple[str, ...] = ("inbound", "outbound", "all")
+VALID_CALL_DEVICES: tuple[str, ...] = ("desktop", "mobile", "all")
+VALID_TEXT_STATES: tuple[str, ...] = ("active", "archived", "spam", "inbox")
 # 'abandoned', 'voice_assist' and 'all' come from CallRail's own 400 enum
 # (live-verified 2026-11-10); the docs table still lists only the first five.
 VALID_CALL_TYPES: tuple[str, ...] = (
@@ -1845,13 +1846,16 @@ def list_text_messages(
     end_date: str | None = None,
     per_page: int = 100,
     page: int = 1,
+    search: str | None = None,
+    state: str | None = None,
+    fields: str | None = None,
+    time_zone: str | None = None,
 ) -> str:
     """List SMS/text message conversations sent to or received via
     CallRail trackers. Paginated. Filterable by company and date window.
 
     Receiving SMS works on standard accounts. Outbound SMS sending
-    requires CallRail's A2P SMS API permission (returns 403 otherwise);
-    see `create_text_message` notes if available on your plan.
+    requires CallRail's A2P SMS registration and is not offered here.
 
     Args:
         account_id: CallRail account ID. Auto-resolves if omitted.
@@ -1861,6 +1865,11 @@ def list_text_messages(
         end_date: 'YYYY-MM-DD' (defaults to today).
         per_page: Page size (max 250).
         page: 1-indexed.
+        search: Matches customer phone number and customer name.
+        state: 'active', 'archived', 'spam' or 'inbox'. Spam conversations
+            are left out unless you ask for them by name.
+        fields: Comma-separated extras, for example 'lead_status,source'.
+        time_zone: IANA zone for the window's day boundaries.
 
     Returns:
         JSON string with `page`, `per_page`, `total_pages`,
@@ -1871,10 +1880,21 @@ def list_text_messages(
     ok, msg = _validate_window(days, start_date, end_date)
     if not ok:
         return _err_msg(msg)
+    if state is not None:
+        ok, msg = _validate_choice(state, "state", VALID_TEXT_STATES)
+        if not ok:
+            return _err_msg(msg)
+    if time_zone is not None:
+        ok, msg = _validate_time_zone(time_zone)
+        if not ok:
+            return _err_msg(msg)
     try:
         aid = client.resolve_account_id(account_id)
         params: dict[str, Any] = {"per_page": _clamp_per_page(per_page), "page": _clamp_page(page)}
-        params.update(_date_window(days, start_date, end_date))
+        params.update(_date_window(days, start_date, end_date, tz=time_zone or "UTC"))
+        for key, val in (("search", search), ("state", state), ("fields", fields), ("time_zone", time_zone)):
+            if val:
+                params[key] = val
         if company_id:
             params["company_id"] = company_id
         return _ok(client.get(f"a/{aid}/text-messages.json", params))
@@ -2058,16 +2078,19 @@ def search_calls_by_number(
     account_id: str | None = None,
     company_id: str | None = None,
     days: int = 90,
+    time_zone: str | None = None,
 ) -> str:
     """Find calls from/to a specific phone number. Matches on the last 10 digits
     of the stored `customer_phone_number` so any format works.
 
     Args:
-        phone_number: Any format, normalized to digits-only.
+        phone_number: Any format, normalized to digits-only. A trailing
+            extension ("x77", "ext. 77") and leading zeros are dropped.
             Must contain at least 7 digits to avoid false positives.
         account_id: Auto-resolves.
         company_id: Optional company filter.
         days: Lookback window (default 90).
+        time_zone: IANA zone for the window's day boundaries.
     """
     phone_number = _id_str(phone_number)
     # A phone number arriving as a JSON number (int) is plausible from
@@ -2080,7 +2103,14 @@ def search_calls_by_number(
         return _err_msg(
             f"phone_number must be a string (got {type(phone_number).__name__})."
         )
-    digits = _digits_only(phone_number or "")
+    if time_zone is not None:
+        ok, msg = _validate_time_zone(time_zone)
+        if not ok:
+            return _err_msg(msg)
+    # Extensions and trunk / international-prefix zeros are never part of
+    # the stored E.164 number, so keeping them made every search miss.
+    bare = re.sub(r"(?i)\s*[;,]?\s*(?:ext(?:ension)?|x)[\s.:=]*[0-9]{1,8}\s*$", "", phone_number or "")
+    digits = _digits_only(bare).lstrip("0")
     if len(digits) < 7:
         return _err_msg(
             f"phone_number must contain at least 7 digits after stripping non-digits "
@@ -2100,7 +2130,9 @@ def search_calls_by_number(
             "per_page": MAX_PER_PAGE,
             "fields": "source,source_name,customer_phone_number,customer_name,answered,duration,first_call",
         }
-        params.update(_date_window(days, None, None))
+        params.update(_date_window(days, None, None, tz=time_zone or "UTC"))
+        if time_zone:
+            params["time_zone"] = time_zone
         # CallRail's `search` matches any fragment of customer_number
         # (live-verified 2026-10-05), so one page usually replaces a 50-page
         # scan. The exact suffix match below still decides what is returned,
@@ -2218,6 +2250,11 @@ def update_call(
         return _err_msg(
             f"tags list length {len(tags)} exceeds max {_MAX_TAGS_PER_REQUEST}."
         )
+    if tags:
+        cleaned = _clean_tag_list(tags)
+        if not cleaned:
+            return _err_msg("tags only contained empty or non-string entries.")
+        tags = cleaned
     if spam is False:
         return _err_msg(
             "spam=False is not supported: CallRail does not allow un-marking "
@@ -2312,6 +2349,8 @@ def add_call_tags(call_id: str, tags: list[str], account_id: str | None = None) 
     cleaned = _clean_tag_list(tags)
     if not cleaned:
         return _err_msg("tags is empty (or only contained empty/whitespace strings).")
+    if len(cleaned) > _MAX_TAGS_PER_REQUEST:
+        return _err_msg(f"tags list length {len(cleaned)} exceeds max {_MAX_TAGS_PER_REQUEST}.")
     try:
         aid = client.resolve_account_id(account_id)
         existing = client.get(f"a/{aid}/calls/{call_id}.json", {"fields": "tags"}).get("tags")
@@ -2407,6 +2446,11 @@ def update_form_submission(
         return _err_msg(
             f"tags list length {len(tags)} exceeds max {_MAX_TAGS_PER_REQUEST}."
         )
+    if tags:
+        cleaned = _clean_tag_list(tags)
+        if not cleaned:
+            return _err_msg("tags only contained empty or non-string entries.")
+        tags = cleaned
     if value is not None:
         ok, msg = _validate_finite(value, "value")
         if not ok:
@@ -2648,8 +2692,11 @@ def delete_tag(tag_id: str | int, account_id: str | None = None) -> str:
         return _err_msg(f"tag_id={tag_id!r} must be numeric (CallRail tag IDs are integers).")
     try:
         aid = client.resolve_account_id(account_id)
-        client.delete(f"a/{aid}/tags/{tag_id}.json")
-        return _ok({"deleted": True, "tag_id": tag_id})
+        resp = client.delete(f"a/{aid}/tags/{tag_id}.json")
+        out: dict[str, Any] = {"deleted": True, "tag_id": tag_id}
+        if resp.get("already_gone"):
+            out["already_gone"] = True
+        return _ok(out)
     except CallRailError as e:
         return _err(e)
 
@@ -2718,7 +2765,10 @@ def usage_summary(
     each client is contributing to the agency's CallRail bill. Useful for:
       - Deciding which client to renegotiate / upsell / drop
       - Sanity-checking the upcoming invoice
-      - Quarterly reviews
+
+    The cost estimate is for ONE billing cycle: one base fee and one bundle
+    of minutes. For windows that are not about a month, read the minutes and
+    ignore `estimated_cycle_total` (the response says so in `cost_warning`).
 
     Pricing assumes Call Tracking Starter ($50 base + 5 numbers + 250 mins
     bundled; $3/local number, $5/toll-free number, $0.05/local minute,
@@ -2957,8 +3007,23 @@ def usage_summary(
                 del r["_cost_unrounded"]
         per_company.sort(key=lambda r: r.get("estimated_cost_share", 0), reverse=True)
 
+        cost_warning = None
+        try:
+            w_end = date_params.get("end_date") or datetime.now(timezone.utc).date().isoformat()
+            w_days = (date.fromisoformat(w_end) - date.fromisoformat(date_params["start_date"])).days + 1
+        except (KeyError, ValueError):
+            w_days = 30
+        if not 26 <= w_days <= 33:
+            cost_warning = (
+                f"This window covers {w_days} days, but the cost model charges one monthly base "
+                f"fee and one monthly minute bundle. Treat estimated_cycle_total and the cost "
+                f"shares as wrong for this window; the minutes and number counts are correct."
+            )
+        inactive = [c.get("name") for c in companies if c.get("status") != "active"]
         return _ok({
             "window": date_params or {"days": days},
+            "cost_warning": cost_warning,
+            "excluded_inactive_companies": len(inactive),
             "agency": {
                 "plan": "Call Tracking Starter",
                 "base_monthly": PRICING_BASE_MONTHLY,
@@ -2992,6 +3057,9 @@ def usage_summary(
                 "differentiated; all minutes priced at local rate. Negligible "
                 "for accounts without toll-free numbers.",
                 "SMS overage is not included in the cost estimate.",
+                "Disabled companies are not scanned (see "
+                "`excluded_inactive_companies`), so minutes they used before "
+                "being disabled are missing from the totals.",
                 "Partial failures (per-company API errors) appear in "
                 "`partial_failures`; companies in that list are excluded from "
                 "totals, so the agency_total may under-estimate by the failed "
@@ -3071,7 +3139,7 @@ def call_eligibility_check(
                     # (e.g. "Bing Ads (migrated from Google)" would substring-
                     # match as Google on source_name but is clearly Bing).
                     "gclid,utm_source,utm_medium,duration,answered,"
-                    "source,source_name,first_call,landing_page_url"
+                    "source,source_name,first_call,landing_page_url,call_disposition"
                 )
             },
         )
@@ -3103,8 +3171,9 @@ def call_eligibility_check(
             answered = bool(raw_answered)
         # CallRail counts voicemail as missed in every filter and report and
         # typically uploads only answered calls, so voicemail must not pass.
-        voicemail = bool(call_data.get("voicemail"))
-        answered = answered and not voicemail
+        disposition = call_data.get("call_disposition")
+        voicemail = bool(call_data.get("voicemail")) or disposition in ("voicemail", "voicemail_abandoned")
+        answered = _human_answered({**call_data, "answered": answered})
 
         # Heuristic: Google source = utm_source=google (GMB + paid) OR
         # CallRail internal `source` slug starts with 'google_' (e.g.
@@ -3151,6 +3220,8 @@ def call_eligibility_check(
                 "Call reached voicemail, which CallRail counts as missed. "
                 "CallRail typically only uploads answered calls."
                 if voicemail else
+                "Call was handled by CallRail's Voice Assist, not by a person."
+                if disposition == "voice_assist" else
                 "Call was not answered. CallRail typically only uploads "
                 "answered calls."
             )
@@ -3176,6 +3247,7 @@ def call_eligibility_check(
             "call_facts": {
                 "duration_seconds": duration,
                 "answered": answered,
+                "call_disposition": disposition,
                 "gclid": gclid,
                 "utm_source": call_data.get("utm_source"),
                 "source": call_data.get("source"),
@@ -3209,6 +3281,10 @@ def compare_periods(
     account_id: str | None = None,
 ) -> str:
     """Compare current N-day window vs the previous N-day window.
+
+    Both windows are the same length and never overlap. As everywhere in
+    this server, `days=N` means N full days plus today so far, so each
+    window covers N+1 calendar dates.
 
     Returns per-company minute / call deltas + agency-wide totals. Useful
     for "is Malick growing?", "did we lose Stewart traffic this month?",
@@ -3451,12 +3527,20 @@ def bulk_update_calls(
     set_spam: bool | None = None,
     dry_run: bool = True,
     account_id: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    time_zone: str | None = None,
+    direction: str | None = None,
+    call_type: str | None = None,
+    tracker_id: str | None = None,
+    min_duration: int | None = None,
+    max_duration: int | None = None,
 ) -> str:
     """Apply the same update to every call matching a filter.
 
     Useful for: "tag every Bing call this month as low-priority",
-    "mark all <30s unanswered calls from this number as spam",
-    "add a note to every call from a specific landing page". Replaces
+    "tag every abandoned call under 10 seconds on this tracker",
+    "add a note to every missed call last week". Replaces
     dozens of sequential `update_call` invocations with one tool call.
 
     **Safety:** `dry_run=True` by default, so this tool returns a preview
@@ -3476,10 +3560,19 @@ def bulk_update_calls(
         source: applied CLIENT-SIDE (exact, case-insensitive match on each
             call's `source` field) because CallRail has no server-side
             source filter. Matching happens before the 500-cap is applied.
+        start_date / end_date: 'YYYY-MM-DD', override `days`. Use them to
+            work through more than 500 matches in slices.
+        time_zone: IANA zone for the window's day boundaries.
+        direction: 'inbound' | 'outbound' | 'all'.
+        call_type: 'first_call' | 'missed' | 'abandoned' | 'voicemails' |
+            'inbound' | 'outbound' | 'voice_assist' | 'all'.
+        tracker_id: only calls to this tracker ('TRK...').
+        min_duration / max_duration: seconds, inclusive, applied client-side
+            before the cap. Calls with no duration never match.
         set_tags_add: tag names to ADD to each matched call (preserves
             existing tags). Mutually compatible with other set_* fields.
         set_note: note text to set on each matched call (replaces existing).
-        set_lead_status: e.g. 'good_lead', 'not_a_lead'.
+        set_lead_status: 'good_lead' or 'not_a_lead'.
         set_spam: True to mark spam. NOTE: CallRail does not support
             un-marking spam via the API, so set_spam=False is rejected.
         dry_run: If True (default), return preview only. False = commit.
@@ -3500,6 +3593,36 @@ def bulk_update_calls(
     """
     if source is not None and not isinstance(source, str):
         return _err_msg("source must be a string.")
+    # An empty filter must never widen a bulk write: `source=""` used to
+    # mean "no source filter", i.e. every call in the window.
+    if source is not None and not source.strip():
+        return _err_msg("source is empty. Omit it, or pass the source to match.")
+    if company_id is not None:
+        ok, msg = _require_non_empty(company_id, "company_id")
+        if ok:
+            ok, msg = _validate_id_shape(company_id, "company_id", prefix="COM")
+        if not ok:
+            return _err_msg(msg)
+    if tracker_id is not None:
+        ok, msg = _validate_id_shape(tracker_id, "tracker_id", prefix="TRK")
+        if not ok:
+            return _err_msg(msg)
+    for val, nm, choices in (
+        (direction, "direction", VALID_CALL_DIRECTIONS),
+        (call_type, "call_type", VALID_CALL_TYPES),
+        (set_lead_status, "set_lead_status", VALID_LEAD_STATUS_WRITES),
+    ):
+        if val is not None:
+            ok, msg = _validate_choice(val, nm, choices)
+            if not ok:
+                return _err_msg(msg)
+    for dval, nm in ((min_duration, "min_duration"), (max_duration, "max_duration")):
+        if dval is not None and (isinstance(dval, bool) or not isinstance(dval, int) or dval < 0):
+            return _err_msg(f"{nm} must be a non-negative integer number of seconds.")
+    if time_zone is not None:
+        ok, msg = _validate_time_zone(time_zone)
+        if not ok:
+            return _err_msg(msg)
     # Require at least one filter to avoid "update every call ever".
     # Coerce `days` BEFORE the < comparison: a loose-JSON MCP client
     # sending days="7" previously raised an uncaught TypeError here
@@ -3507,7 +3630,7 @@ def bulk_update_calls(
     # v0.4.7 _date_window and v0.5.3 spam_detector cap fixes.
     days_int = _coerce_days_int(days)
     if (not company_id and not source and not answered and answer_status is None
-            and (days_int is None or days_int < 1)):
+            and not start_date and (days_int is None or days_int < 1)):
         return _err_msg(
             "bulk_update_calls requires at least one filter "
             "(company_id, source, answer_status, or days>=1) to avoid "
@@ -3543,10 +3666,6 @@ def bulk_update_calls(
         ok, msg = _validate_length(set_note, "set_note", _MAX_NOTE_LEN)
         if not ok:
             return _err_msg(msg)
-    if set_lead_status is not None:
-        ok, msg = _require_non_empty(set_lead_status, "set_lead_status")
-        if not ok:
-            return _err_msg(msg)
     if set_tags_add is not None:
         cleaned = _clean_tag_list(set_tags_add)
         if not cleaned:
@@ -3556,14 +3675,23 @@ def bulk_update_calls(
                 f"set_tags_add length {len(cleaned)} exceeds max {_MAX_TAGS_PER_REQUEST}."
             )
         set_tags_add = cleaned
-    ok, msg = _validate_window(days, None, None)
+    # require_window: days=0 would let CallRail pick the window for a write.
+    ok, msg = _validate_window(days, start_date, end_date, require_window=True)
     if not ok:
         return _err_msg(msg)
 
     try:
         aid = client.resolve_account_id(account_id)
         # List matching calls (paginated, capped).
-        params: dict[str, Any] = {"per_page": 250, **_date_window(days, None, None)}
+        params: dict[str, Any] = {
+            "per_page": 250, **_date_window(days, start_date, end_date, tz=time_zone or "UTC"),
+        }
+        for key, fval in (
+            ("time_zone", time_zone), ("direction", direction),
+            ("call_type", call_type), ("tracker_id", tracker_id),
+        ):
+            if fval:
+                params[key] = fval
         if company_id:
             params["company_id"] = company_id
         if status:
@@ -3573,6 +3701,11 @@ def bulk_update_calls(
         # Track whether we broke out due to cap so we can surface
         # "there are more" to the caller (silent truncation risk).
         truncated_at_cap = False
+        # When tags are the only change, a call that already has them all
+        # needs no write. Skipping it before the cap is what lets a second
+        # run reach the calls the first run could not.
+        tags_only = set_tags_add is not None and set_note is None and set_lead_status is None and set_spam is None
+        already_tagged = 0
         want_source = source.strip().lower() if source else None
         scan: dict[str, Any] = {}
         for call in client.paginate(
@@ -3586,6 +3719,18 @@ def bulk_update_calls(
                 got = call.get("source") if isinstance(call, dict) else None
                 if not isinstance(got, str) or got.strip().lower() != want_source:
                     continue
+            if min_duration is not None or max_duration is not None:
+                try:
+                    secs = int(float(call["duration"]))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                if min_duration is not None and secs < min_duration:
+                    continue
+                if max_duration is not None and secs > max_duration:
+                    continue
+            if tags_only and set(set_tags_add or []) <= set(_tag_names_from(call.get("tags"))):
+                already_tagged += 1
+                continue
             if len(matched) >= _BULK_UPDATE_CAP:
                 truncated_at_cap = True
                 break
@@ -3595,20 +3740,22 @@ def bulk_update_calls(
             return _ok({
                 "dry_run": True,
                 "matched": len(matched),
+                "already_tagged_skipped": already_tagged,
                 "cap": _BULK_UPDATE_CAP,
                 "truncated_at_cap": truncated_at_cap,
                 "scan_truncated": bool(scan.get("truncated")),
                 "hint": (
                     f"Filter matched >= {_BULK_UPDATE_CAP} calls; additional "
-                    f"matches were NOT loaded. Narrow the filter or run "
-                    f"multiple passes."
+                    f"matches were NOT loaded. Use start_date/end_date to "
+                    f"work through them in smaller slices."
                 ) if truncated_at_cap else None,
                 "would_update_calls": [
                     {
                         "id": c.get("id"),
                         "source": c.get("source"),
                         "duration": c.get("duration"),
-                        "answered": c.get("answered"),
+                        "answered": _human_answered(c),
+                        "call_disposition": c.get("call_disposition"),
                         "voicemail": c.get("voicemail"),
                         "customer_name": c.get("customer_name"),
                         "current_tags": _tag_names_from(c.get("tags")),
@@ -3660,7 +3807,7 @@ def bulk_update_calls(
                 client.put(f"a/{aid}/calls/{cid}.json", body)
                 updated += 1
             except CallRailError as e:
-                failures.append({"call_id": cid, "error": str(e), "status": e.status})
+                failures.append({"call_id": cid, "error": str(e), "status": e.status, "body": str(e.body or "")[:300]})
             except Exception as e:
                 # B9 fix: catch ANY unexpected error per call so the loop
                 # doesn't abort mid-batch leaving the user with no audit
@@ -3674,15 +3821,16 @@ def bulk_update_calls(
         return _ok({
             "dry_run": False,
             "matched": len(matched),
+            "already_tagged_skipped": already_tagged,
             "updated": updated,
             "failed_count": len(failures),
             "failures": failures,
             "truncated_at_cap": truncated_at_cap,
-                "scan_truncated": bool(scan.get("truncated")),
+            "scan_truncated": bool(scan.get("truncated")),
             "hint": (
                 f"Filter matched >= {_BULK_UPDATE_CAP} calls; only the "
                 f"first {_BULK_UPDATE_CAP} were updated. Additional "
-                f"matches remain untouched. Narrow the filter or run again."
+                f"matches remain untouched. Use start_date/end_date to reach them."
             ) if truncated_at_cap else None,
         })
     except CallRailError as e:
@@ -3696,6 +3844,7 @@ def spam_detector(
     auto_tag: bool = False,
     tag_name: str = "auto_detected_spam",
     account_id: str | None = None,
+    time_zone: str | None = None,
 ) -> str:
     """Heuristically identify likely-spam calls and (optionally) tag them.
 
@@ -3704,7 +3853,8 @@ def spam_detector(
       +1 if not answered
       +1 if first_call AND duration < 30 seconds
       +1 if same caller appears >=3 times in window (likely auto-dialer)
-    A call scoring >= 3 is flagged as likely spam.
+    A call scoring >= 3 is flagged as likely spam. Only inbound calls are
+    scanned, and the duration rules are skipped when CallRail reports none.
 
     Args:
         company_id: Restrict to one company (recommended).
@@ -3721,6 +3871,7 @@ def spam_detector(
             'auto_detected_spam'. Auto-creates the tag at company level
             if it doesn't exist (CallRail's behavior).
         account_id: Auto-resolves if omitted.
+        time_zone: IANA zone for the window's day boundaries.
 
     Returns:
         - score breakdown by call
@@ -3743,6 +3894,21 @@ def spam_detector(
             f"can blow up memory on high-volume clients (full call list "
             f"is materialized for scoring). Run multiple narrower scans."
         )
+    if company_id is not None:
+        ok, msg = _require_non_empty(company_id, "company_id")
+        if ok:
+            ok, msg = _validate_id_shape(company_id, "company_id", prefix="COM")
+        if not ok:
+            return _err_msg(msg)
+    if time_zone is not None:
+        ok, msg = _validate_time_zone(time_zone)
+        if not ok:
+            return _err_msg(msg)
+    if auto_tag:
+        ok, msg = _require_non_empty(tag_name, "tag_name")
+        if not ok:
+            return _err_msg(msg)
+        tag_name = tag_name.strip()
     # auto_tag without company_id would tag spam across EVERY company in
     # the account in one call. Force the user to scope explicitly.
     if auto_tag and not company_id:
@@ -3755,9 +3921,13 @@ def spam_detector(
         aid = client.resolve_account_id(account_id)
         params: dict[str, Any] = {
             "per_page": 250,
-            "fields": "duration,answered,customer_phone_number,first_call,source,customer_name,call_disposition",
-            **_date_window(days, None, None),
+            "fields": "duration,answered,customer_phone_number,first_call,source,customer_name,call_disposition,tags",
+            # Your own unanswered outbound dials look exactly like spam.
+            "direction": "inbound",
+            **_date_window(days, None, None, tz=time_zone or "UTC"),
         }
+        if time_zone:
+            params["time_zone"] = time_zone
         if company_id:
             params["company_id"] = company_id
         scan: dict[str, Any] = {}
@@ -3776,10 +3946,11 @@ def spam_detector(
         # Score each call.
         scored: list[dict[str, Any]] = []
         for c in all_calls:
+            duration: int | None
             try:
-                duration = int(float(c.get("duration") or 0))
-            except (TypeError, ValueError, OverflowError):
-                duration = 0
+                duration = int(float(c["duration"]))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                duration = None
             answered = _human_answered(c)
             voicemail = bool(c.get("voicemail"))
             first_call = bool(c.get("first_call"))
@@ -3787,13 +3958,13 @@ def spam_detector(
             num = num if isinstance(num, str) else ""
             score = 0
             reasons: list[str] = []
-            if duration < 10:
+            if duration is not None and duration < 10:
                 score += 2
                 reasons.append(f"very short ({duration}s)")
             if not answered:
                 score += 1
                 reasons.append("went to voicemail" if voicemail else "not answered")
-            if first_call and duration < 30:
+            if first_call and duration is not None and duration < 30:
                 score += 1
                 reasons.append("first-time short call")
             if num and caller_counts.get(num, 0) >= 3:
@@ -3809,6 +3980,7 @@ def spam_detector(
                 "customer_phone_number": num,
                 "customer_name": c.get("customer_name"),
                 "source": c.get("source"),
+                "tags": _tag_names_from(c.get("tags")),
             })
 
         # Keep the FULL filtered list for auto_tag operations. The
@@ -3844,14 +4016,14 @@ def spam_detector(
         }
 
         if auto_tag and all_likely_spam:
-            ok, msg = _require_non_empty(tag_name, "tag_name")
-            if not ok:
-                return _err_msg(msg)
             tagged = 0
-            already_tagged = 0
+            # Drop already-tagged calls before the cap so a rerun moves on
+            # to the calls the previous run did not reach.
+            untagged = [s for s in all_likely_spam if tag_name not in s["tags"]]
+            already_tagged = likely_spam_total - len(untagged)
             failures: list[dict[str, Any]] = []
-            tag_target = all_likely_spam[:_SPAM_AUTO_TAG_CAP]
-            tag_truncated_at_cap = len(all_likely_spam) > _SPAM_AUTO_TAG_CAP
+            tag_target = untagged[:_SPAM_AUTO_TAG_CAP]
+            tag_truncated_at_cap = len(untagged) > _SPAM_AUTO_TAG_CAP
             # Iterate the (now possibly cap-truncated) list so auto_tag
             # actually covers what we can practically commit in one call.
             for s in tag_target:
@@ -3937,7 +4109,8 @@ def get_company(
         company_id: 'COM...' id.
         account_id: Auto-resolves if omitted.
         fields: Optional attributes (comma-separated), for example
-            'verified_caller_ids'.
+            'verified_caller_ids' or 'premium_ci_enabled' (whether transcripts
+            are available through the API for this company).
 
     Note: Returns the disabled record (with `status: "disabled"`,
     `disabled_at` timestamp) for soft-deleted companies, NOT 404.
@@ -4598,7 +4771,9 @@ def list_integrations(
         account_id: Auto-resolves if omitted.
 
     `fields` (comma-separated) adds optional attributes to each
-    integration.
+    integration, for example 'signing_key' on webhooks. CallRail now signs
+    webhooks with a `Signature-256` header (HMAC-SHA256); the older
+    `Signature` header (HMAC-SHA1) is deprecated and will be removed.
     """
     ok, msg = _require_non_empty(company_id, "company_id")
     if not ok:
@@ -5231,6 +5406,7 @@ def list_notifications(
 VALID_CALL_STATS_GROUP_BY: tuple[str, ...] = (
     "company", "company_id", "source", "keywords",
     "campaign", "referrer", "landing_page", "last_requested_page",
+    "tracker",  # live-verified 2026-12-21, not in the docs table yet
 )
 
 # Metric names accepted by `fields` on /calls/summary.json and
@@ -5680,11 +5856,18 @@ def call_timeseries(
         return _err_msg(
             f"interval={interval!r} must be one of {VALID_TIMESERIES_INTERVALS}."
         )
+    if time_zone is not None:
+        ok, msg = _validate_time_zone(time_zone)
+        if not ok:
+            return _err_msg(msg)
     window = _date_window(days, start_date, end_date, tz=time_zone or "UTC")
-    if interval in (None, "day", "hour") and window.get("start_date"):
+    if interval in (None, "day", "hour", "week") and window.get("start_date"):
+        from zoneinfo import ZoneInfo
+
+        tz_today: Any = ZoneInfo(time_zone) if time_zone and time_zone != "UTC" else timezone.utc
         # An explicit start_date without end_date leaves end_date out of the
         # window (CallRail defaults it to today); this used to KeyError.
-        end_s = window.get("end_date") or datetime.now(timezone.utc).date().isoformat()
+        end_s = window.get("end_date") or datetime.now(tz_today).date().isoformat()
         try:
             span = (
                 date.fromisoformat(end_s)
@@ -5692,12 +5875,12 @@ def call_timeseries(
             ).days + 1
         except ValueError:
             span = 0
-        points = span * 24 if interval == "hour" else span
+        points = span * 24 if interval == "hour" else span // 7 if interval == "week" else span
         if points > _TIMESERIES_MAX_POINTS:
             return _err_msg(
-                f"Requested window spans {points} {'hours' if interval == 'hour' else 'days'}, "
+                f"Requested window spans {points} {interval or 'day'}s, "
                 f"exceeding CallRail's {_TIMESERIES_MAX_POINTS}-data-point limit "
-                f"for /calls/timeseries.json. Use interval='week' or 'month', "
+                f"for /calls/timeseries.json. Use a coarser interval, "
                 f"or narrow the window."
             )
     for val, nm, choices in (
@@ -5875,6 +6058,27 @@ def get_call_page_views(
         return _ok(client.get(f"a/{aid}/calls/{call_id}/page_views.json", params))
     except CallRailError as e:
         return _err(e)
+
+
+def _forbid_unknown_arguments() -> None:
+    """Make every tool reject arguments it does not declare.
+
+    The SDK's argument models drop unknown names silently. For a filter that
+    is dangerous: `bulk_update_calls(max_durration=30, set_spam=True)` would
+    lose the filter and write to every call in the window. Both SDK majors
+    keep the pydantic model on `tool.fn_metadata.arg_model`.
+    """
+    for tool in mcp._tool_manager.list_tools():
+        model = tool.fn_metadata.arg_model
+        model.model_config["extra"] = "forbid"
+        model.model_rebuild(force=True)
+        tool.parameters["additionalProperties"] = False
+
+
+try:
+    _forbid_unknown_arguments()
+except AttributeError:  # pragma: no cover - a future SDK moved the internals
+    logger.warning("Could not enable strict tool arguments on this MCP SDK version.")
 
 
 def main() -> None:
